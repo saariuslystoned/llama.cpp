@@ -10,6 +10,7 @@
 
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-freesched-dmabuf.h"
 #include "ggml-alloc.h"
 #include "ggml-impl.h"
 
@@ -2293,7 +2294,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
-        if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
+        // or two backends may share a zero-copy DMA-BUF buffer without a copy.
+        if (prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
             if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
@@ -2307,6 +2309,16 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                if (ggml_fs_dmabuf_enabled()) {
+                    ggml_backend_t in_b = ggml_backend_sched_get_tensor_backend(sched, input);
+                    const char * in_name  = in_b ? ggml_backend_name(in_b) : "";
+                    const char * dst_name = ggml_backend_name(split_backend);
+                    const bool vk_tpu = (strncmp(in_name, "Vulkan", 6) == 0 && strcmp(dst_name, "EDGETPU") == 0) ||
+                                        (strcmp(in_name, "EDGETPU") == 0 && strncmp(dst_name, "Vulkan", 6) == 0);
+                    if (vk_tpu) {
+                        ggml_fs_dmabuf_record_fallback_copy();
+                    }
+                }
                 host_read_pending |= ggml_backend_sched_copy_input(sched, split, input);
             }
         }

@@ -1,5 +1,7 @@
 #include "ggml-backend.h"
 #include "ggml-backend-impl.h"
+#include "ggml-freesched-dmabuf.h"
+#include <algorithm>
 #include "ggml-cpu.h"
 #include "repack.h"
 #include "traits.h"
@@ -169,6 +171,26 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
 
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
+
+    if (ggml_fs_dmabuf_enabled()) {
+        auto touch_t = [&](const struct ggml_tensor * t) {
+            if (!t || !t->data) return;
+            const struct ggml_tensor * base_t = t->view_src ? t->view_src : t;
+            if (base_t->buffer && ggml_backend_buffer_get_usage(base_t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                return;
+            }
+            void * h = nullptr;
+            if (ggml_fs_dmabuf_lookup(t->data, ggml_nbytes(t), nullptr, nullptr, nullptr, nullptr, &h) && h) {
+                ggml_fs_dmabuf_handoff(h, 1);
+            }
+        };
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const struct ggml_tensor * node = cgraph->nodes[i];
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+            touch_t(node);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) touch_t(node->src[j]);
+        }
+    }
 
     struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
 
@@ -574,7 +596,16 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
 }
 
 static bool ggml_backend_cpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    return ggml_backend_buft_is_host(buft) || ggml_backend_cpu_is_extra_buffer_type(buft);
+    if (ggml_backend_buft_is_host(buft) || ggml_backend_cpu_is_extra_buffer_type(buft)) {
+        return true;
+    }
+    if (ggml_fs_dmabuf_enabled() && buft != nullptr) {
+        const char * name = ggml_backend_buft_name(buft);
+        if (name != nullptr && strncmp(name, "Vulkan", 6) == 0) {
+            return true;
+        }
+    }
+    return false;
     GGML_UNUSED(dev);
 }
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ggml-vulkan.h"
+#include "ggml-freesched-dmabuf.h"
 
 #include <vulkan/vulkan_core.h>
 
@@ -748,6 +749,7 @@ struct vk_device_struct {
     uint64_t suballocation_block_size;
     uint64_t min_imported_host_pointer_alignment;
     bool external_memory_host {};
+    bool external_memory_dmabuf {};
     bool external_semaphore {};
     bool fp16;
     bool bf16;
@@ -1133,6 +1135,7 @@ struct vk_buffer_struct {
     void * ptr;
     size_t size = 0;
     vk::DeviceAddress bda_addr {};
+    void * fs_dmabuf_handle = nullptr;
 
     vk_device device;
 
@@ -1146,6 +1149,10 @@ struct vk_buffer_struct {
         device->buffer_destroy_count.fetch_add(1, std::memory_order_release);
         device->device.freeMemory(device_memory);
         device->device.destroyBuffer(buffer);
+        if (fs_dmabuf_handle != nullptr) {
+            ggml_fs_dmabuf_free(fs_dmabuf_handle);
+            fs_dmabuf_handle = nullptr;
+        }
     }
 };
 

@@ -270,10 +270,9 @@ void ggml_vk_print_device_lost_info(const vk_device& device) {
 void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
 
 size_t vk_tensor_offset(const ggml_tensor * tensor) {
-    if (tensor->view_src) {
-        return (uint8_t *) tensor->view_src->data - (uint8_t *) vk_ptr_base;
-    }
-    return (uint8_t *) tensor->data - (uint8_t *) vk_ptr_base;
+    const ggml_tensor * base_t = tensor->view_src ? tensor->view_src : tensor;
+    void * base_ptr = (base_t->buffer != nullptr) ? ggml_backend_buffer_get_base(base_t->buffer) : vk_ptr_base;
+    return (uint8_t *) base_t->data - (uint8_t *) base_ptr;
 }
 
 size_t ggml_vk_tensor_buffer_offset(const ggml_backend_vk_context * ctx, const ggml_tensor * t) {
@@ -4830,6 +4829,8 @@ vk_device ggml_vk_get_device(size_t idx) {
         bool shader_float8_extension = false;
         bool workgroup_memory_explicit_layout_support = false;
         bool shader_clock_support = false;
+        bool has_ext_mem_fd = false;
+        bool has_ext_mem_dmabuf = false;
 
         for (const auto& properties : ext_props) {
             if (strcmp("VK_KHR_maintenance4", properties.extensionName) == 0) {
@@ -4902,6 +4903,10 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->memory_priority = true;
             } else if (strcmp("VK_EXT_external_memory_host", properties.extensionName) == 0) {
                 device->external_memory_host = true;
+            } else if (strcmp("VK_KHR_external_memory_fd", properties.extensionName) == 0) {
+                has_ext_mem_fd = true;
+            } else if (strcmp("VK_EXT_external_memory_dma_buf", properties.extensionName) == 0) {
+                has_ext_mem_dmabuf = true;
             } else if (strcmp("VK_KHR_external_semaphore_fd", properties.extensionName) == 0) {
                 device->external_semaphore = true;
 #if defined(VK_EXT_shader_64bit_indexing)
@@ -5293,6 +5298,11 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         if (device->external_memory_host) {
             device_extensions.push_back("VK_EXT_external_memory_host");
+        }
+        if (has_ext_mem_fd && has_ext_mem_dmabuf) {
+            device->external_memory_dmabuf = true;
+            device_extensions.push_back("VK_KHR_external_memory_fd");
+            device_extensions.push_back("VK_EXT_external_memory_dma_buf");
         }
         if (device->external_semaphore) {
             device_extensions.push_back("VK_KHR_external_semaphore_fd");
@@ -14927,9 +14937,13 @@ void ggml_backend_vk_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 }
 
 void * ggml_backend_vk_buffer_get_base(ggml_backend_buffer_t buffer) {
+    if (ggml_fs_dmabuf_enabled() && buffer != nullptr && buffer->context != nullptr) {
+        ggml_backend_vk_buffer_context * ctx = (ggml_backend_vk_buffer_context *) buffer->context;
+        if (ctx->dev_buffer != nullptr && ctx->dev_buffer->ptr != nullptr) {
+            return ctx->dev_buffer->ptr;
+        }
+    }
     return vk_ptr_base;
-
-    UNUSED(buffer);
 }
 
 enum ggml_status ggml_backend_vk_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor) {
@@ -16281,6 +16295,10 @@ static int32_t find_first_set(uint32_t x) {
 
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
+    if (ggml_fs_dmabuf_enabled()) {
+        ggml_fs_dmabuf_prepare_vk();
+        ggml_fs_dmabuf_record_vk_op(static_cast<uint64_t>(cgraph->n_nodes));
+    }
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
     ctx->device->diag_cgraph = nullptr;
@@ -17481,6 +17499,12 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
     };
     // non-compute ops are never executed here; their size is bounded by the buffer allocation limit
     const bool non_compute = ggml_op_is_empty(op->op);
+    if (!non_compute && ggml_fs_phase_split_enabled()) {
+        const int64_t cur_m = ggml_fs_cur_batch_tokens();
+        if (cur_m > 0 && cur_m < ggml_fs_prefill_m_threshold()) {
+            return false;
+        }
+    }
     for (int i = 0; i < GGML_MAX_SRC; i++) {
         if (op->src[i] && !non_compute && !tensor_size_supported(ggml_nbytes(op->src[i]))) {
             return false;
@@ -17536,6 +17560,39 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_MUL_MAT_ID:
             {
                 ggml_type src0_type = op->src[0]->type;
+                if (ggml_fs_hybrid_enabled() &&
+                    (src0_type == GGML_TYPE_Q4_0 || src0_type == GGML_TYPE_Q8_0) &&
+                    op->type == GGML_TYPE_F32 &&
+                    op->src[1] && op->src[1]->type == GGML_TYPE_F32) {
+                    const int64_t K = op->src[0]->ne[0];
+                    const int64_t N = op->src[0]->ne[1];
+                    const int64_t M = (op->op == GGML_OP_MUL_MAT_ID && op->src[2])
+                        ? op->src[2]->ne[1]
+                        : ggml_nrows(op->src[1]);
+                    const bool shape_ok = (K >= 128 && N >= 128 && N <= 65536 && (K % 32) == 0);
+                    bool mmid_ok = true;
+                    if (op->op == GGML_OP_MUL_MAT_ID) {
+                        const char * mmid_env = getenv("OPENBUENOS_EDGETPU_MUL_MAT_ID");
+                        const char * dmoe_env = getenv("GGML_FREESCHED_DECODE_MOE");
+                        mmid_ok = (mmid_env != nullptr && atoi(mmid_env) > 0) ||
+                                  (dmoe_env != nullptr && atoi(dmoe_env) > 0);
+                    }
+                    bool layer_ok = true;
+                    if (ggml_fs_core_on_tpu_enabled() && op->src[0]->name[0] != '\0') {
+                        layer_ok = false;
+                        for (int blk = 6; blk <= 17; ++blk) {
+                            char pat[16];
+                            snprintf(pat, sizeof(pat), "blk.%d.", blk);
+                            if (strstr(op->src[0]->name, pat) != nullptr) {
+                                layer_ok = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (shape_ok && mmid_ok && layer_ok && M < ggml_fs_prefill_m_threshold()) {
+                        return false;
+                    }
+                }
                 // matmul paths bind these at their raw offset
                 for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{op->src[0], op->src[1], ggml_get_src_scale(op, 0)}) {
                     if (t && (vk_tensor_offset(t) + t->view_offs) % device->properties.limits.minStorageBufferOffsetAlignment != 0) {

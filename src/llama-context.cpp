@@ -1,4 +1,5 @@
 #include "llama-context.h"
+#include "ggml-freesched-dmabuf.h"
 
 #include "ggml.h"
 #include "llama-arch.h"
@@ -537,11 +538,28 @@ llama_context::llama_context(
         backend_ptrs.clear();
         backend_buf_exp_size.clear();
 
+        ggml_backend_buffer_type_t fs_vk_buft = nullptr;
+        if (ggml_fs_dmabuf_enabled()) {
+            for (auto & backend : backends) {
+                const char * bname = ggml_backend_name(backend.get());
+                if (bname && std::strncmp(bname, "Vulkan", 6) == 0) {
+                    fs_vk_buft = ggml_backend_get_default_buffer_type(backend.get());
+                    break;
+                }
+            }
+        }
+
         for (auto & backend : backends) {
             auto * buft = ggml_backend_get_default_buffer_type(backend.get());
             auto backend_type = ggml_backend_dev_type(ggml_backend_get_device(backend.get()));
 
-            if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
+            const char * unified_cpu_env = std::getenv("GGML_FREESCHED_UNIFIED_CPU");
+            const bool   unified_cpu     = (unified_cpu_env != nullptr && std::atoi(unified_cpu_env) != 0);
+            if (fs_vk_buft != nullptr &&
+                (backend_type == GGML_BACKEND_DEVICE_TYPE_ACCEL ||
+                 (unified_cpu && backend_type == GGML_BACKEND_DEVICE_TYPE_CPU))) {
+                buft = fs_vk_buft;
+            } else if (backend_type == GGML_BACKEND_DEVICE_TYPE_CPU && !model.devices.empty()) {
                 // use the host buffer of the first device CPU for faster transfer of the intermediate state
                 const auto & dev = model.devices[0];
                 auto * host_buft = ggml_backend_dev_host_buffer_type(dev.dev);
@@ -1856,7 +1874,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        ggml_fs_set_cur_batch_tokens(static_cast<int64_t>(ubatch.n_tokens));
+        const bool alloc_ok = ggml_backend_sched_alloc_graph(sched.get(), gf);
+        ggml_fs_set_cur_batch_tokens(0);
+        if (!alloc_ok) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;

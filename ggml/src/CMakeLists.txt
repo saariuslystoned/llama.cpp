@@ -188,6 +188,7 @@ add_library(ggml-base
             ../include/ggml-alloc.h
             ../include/ggml-backend.h
             ../include/ggml-cpp.h
+            ../include/ggml-freesched-dmabuf.h
             ../include/ggml-opt.h
             ../include/gguf.h
             ggml.c
@@ -195,12 +196,23 @@ add_library(ggml-base
             ggml-alloc.c
             ggml-backend.cpp
             ggml-backend-meta.cpp
+            ggml-freesched-dmabuf.cpp
             ggml-opt.cpp
             ggml-threading.cpp
             ggml-threading.h
             ggml-quants.c
             ggml-quants.h
             gguf.cpp)
+
+set(FREESCHED_SOURCE_DIR "" CACHE PATH "Optional path to freesilicon/freesched checkout for zero-copy DMA-BUF")
+if (FREESCHED_SOURCE_DIR AND EXISTS "${FREESCHED_SOURCE_DIR}/CMakeLists.txt")
+    set(FREESCHED_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    add_subdirectory("${FREESCHED_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/freesched" EXCLUDE_FROM_ALL)
+    target_compile_options(freesched PRIVATE -Wno-cast-qual)
+    target_link_libraries(ggml-base PRIVATE freesched::freesched)
+    target_compile_definitions(ggml-base PRIVATE GGML_HAVE_FREESCHED=1)
+    message(STATUS "ggml-base: linking freesched zero-copy DMA-BUF from ${FREESCHED_SOURCE_DIR}")
+endif()
 
 set_target_properties(ggml-base PROPERTIES
     VERSION ${GGML_VERSION}

@@ -1,4 +1,5 @@
 #include "ggml-edgetpu.h"
+#include "ggml-freesched-dmabuf.h"
 
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
@@ -1056,6 +1057,9 @@ static const char * ggml_backend_edgetpu_get_name(ggml_backend_t backend) {
 
 static void ggml_backend_edgetpu_free(ggml_backend_t backend) {
     auto * ctx = static_cast<ggml_backend_edgetpu_context *>(backend->context);
+    if (ctx && ctx->ob_ctx) {
+        ggml_fs_dmabuf_detach_tpu(ctx->ob_ctx);
+    }
     delete ctx;
     delete backend;
 }
@@ -2645,11 +2649,53 @@ static void prepack_cgraph_weights_once(ggml_backend_edgetpu_context * ctx,
     }
 }
 
+static uint64_t edgetpu_fs_map_dmabuf_cb(void * ob_ctx_void, int dmabuf_fd, size_t size) {
+    auto * ob_ctx = static_cast<ob_context_t *>(ob_ctx_void);
+    if (!ob_ctx || dmabuf_fd < 0 || size == 0) {
+        return 0;
+    }
+    uint64_t iova = 0;
+    const ob_status_t st = ob_dmabuf_map(ob_ctx, dmabuf_fd, 0u, static_cast<uint64_t>(size), OB_BUF_BIDIRECTIONAL, &iova);
+    return (st == OB_OK) ? iova : 0;
+}
+
+static void edgetpu_fs_unmap_dmabuf_cb(void * ob_ctx_void, uint64_t iova) {
+    auto * ob_ctx = static_cast<ob_context_t *>(ob_ctx_void);
+    if (ob_ctx && iova != 0) {
+        ob_dmabuf_unmap(ob_ctx, iova);
+    }
+}
+
 static ggml_status ggml_backend_edgetpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     auto * ctx = static_cast<ggml_backend_edgetpu_context *>(backend->context);
     ctx->total_graph_evals += 1;
 
     prepack_cgraph_weights_once(ctx, cgraph);
+
+    if (ggml_fs_dmabuf_enabled()) {
+        ggml_fs_dmabuf_record_tpu_op(static_cast<uint64_t>(cgraph->n_nodes));
+        auto touch_tensor = [&](const struct ggml_tensor * t) {
+            if (!t || !t->data) return;
+            const struct ggml_tensor * base_t = t->view_src ? t->view_src : t;
+            if (base_t->buffer && ggml_backend_buffer_get_usage(base_t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                return;
+            }
+            void * handle = nullptr;
+            if (ggml_fs_dmabuf_lookup(t->data, ggml_nbytes(t), nullptr, nullptr, nullptr, nullptr, &handle) && handle) {
+                uint64_t iova = 0;
+                ggml_fs_dmabuf_ensure_tpu_iova(handle, ctx->ob_ctx, edgetpu_fs_map_dmabuf_cb, edgetpu_fs_unmap_dmabuf_cb, &iova);
+                ggml_fs_dmabuf_handoff(handle, 1);
+            }
+        };
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            struct ggml_tensor * node = cgraph->nodes[i];
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) continue;
+            touch_tensor(node);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                touch_tensor(node->src[j]);
+            }
+        }
+    }
 
     for (int i = 0; i < cgraph->n_nodes; ++i) {
         struct ggml_tensor * node = cgraph->nodes[i];
@@ -3333,7 +3379,16 @@ static bool ggml_backend_edgetpu_device_supports_op(ggml_backend_dev_t dev, cons
 
 static bool ggml_backend_edgetpu_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     GGML_UNUSED(dev);
-    return buft == ggml_backend_edgetpu_buffer_type() || ggml_backend_buft_is_host(buft);
+    if (buft == ggml_backend_edgetpu_buffer_type() || ggml_backend_buft_is_host(buft)) {
+        return true;
+    }
+    if (ggml_fs_dmabuf_enabled() && buft != nullptr) {
+        const char * name = ggml_backend_buft_name(buft);
+        if (name != nullptr && std::strncmp(name, "Vulkan", 6) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static const struct ggml_backend_device_i ggml_backend_edgetpu_device_i = {

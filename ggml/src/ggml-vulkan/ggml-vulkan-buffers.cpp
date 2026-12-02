@@ -1,9 +1,14 @@
 #include "ggml-vulkan-common.h"
+#include "ggml-freesched-dmabuf.h"
 
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
 #include <shared_mutex>
+#if defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 static void * portable_aligned_malloc(size_t align, size_t size) {
 #ifdef _WIN32
@@ -217,7 +222,130 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
     }
 }
 
+#if defined(__linux__)
+static vk_buffer ggml_vk_create_buffer_dmabuf(vk_device& device, size_t size) {
+    if (!device->external_memory_dmabuf || size == 0 || size > device->max_buffer_size) {
+        return nullptr;
+    }
+    void * cpu_ptr   = nullptr;
+    int    dmabuf_fd = -1;
+    void * fs_handle = nullptr;
+    if (!ggml_fs_dmabuf_alloc(size, &cpu_ptr, &dmabuf_fd, &fs_handle) || dmabuf_fd < 0 || !cpu_ptr) {
+        return nullptr;
+    }
+
+    vk_buffer buf = std::make_shared<vk_buffer_struct>();
+    vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer |
+                                       vk::BufferUsageFlagBits::eTransferSrc |
+                                       vk::BufferUsageFlagBits::eTransferDst;
+    vk::MemoryAllocateFlags mem_flags {};
+    if (device->buffer_device_address) {
+        usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
+        mem_flags   |= vk::MemoryAllocateFlagBits::eDeviceAddress;
+    }
+
+    vk::ExternalMemoryBufferCreateInfo ext_bci;
+    ext_bci.handleTypes = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+
+    vk::BufferCreateInfo bci{
+        vk::BufferCreateFlags(),
+        size,
+        usage_flags,
+        vk::SharingMode::eExclusive,
+        0,
+        nullptr,
+    };
+    bci.setPNext(&ext_bci);
+
+    try {
+        buf->buffer = device->device.createBuffer(bci);
+        vk::MemoryRequirements mem_req = device->device.getBufferMemoryRequirements(buf->buffer);
+        vk::MemoryFdPropertiesKHR fd_props =
+            device->device.getMemoryFdPropertiesKHR(vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT, dmabuf_fd);
+        const uint32_t valid_bits = mem_req.memoryTypeBits & fd_props.memoryTypeBits;
+
+        vk::PhysicalDeviceMemoryProperties mem_props = device->physical_device.getMemoryProperties();
+        uint32_t mem_idx = UINT32_MAX;
+        const vk::MemoryPropertyFlags prefs[3] = {
+            vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+            vk::MemoryPropertyFlagBits::eDeviceLocal,
+            vk::MemoryPropertyFlags(),
+        };
+        for (const auto & pref : prefs) {
+            for (uint32_t i = 0; i < mem_props.memoryTypeCount; ++i) {
+                if ((valid_bits & (1u << i)) && ((mem_props.memoryTypes[i].propertyFlags & pref) == pref)) {
+                    mem_idx = i;
+                    break;
+                }
+            }
+            if (mem_idx != UINT32_MAX) {
+                break;
+            }
+        }
+        if (mem_idx == UINT32_MAX) {
+            device->device.destroyBuffer(buf->buffer);
+            ggml_fs_dmabuf_free(fs_handle);
+            return nullptr;
+        }
+
+        const int dup_fd = ::fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+        if (dup_fd < 0) {
+            device->device.destroyBuffer(buf->buffer);
+            ggml_fs_dmabuf_free(fs_handle);
+            return nullptr;
+        }
+
+        vk::MemoryAllocateFlagsInfo mem_flags_info { mem_flags };
+        vk::ImportMemoryFdInfoKHR import_info;
+        import_info.handleType = vk::ExternalMemoryHandleTypeFlagBits::eDmaBufEXT;
+        import_info.fd         = dup_fd;
+        if (device->buffer_device_address) {
+            import_info.setPNext(&mem_flags_info);
+        }
+
+        const vk::DeviceSize alloc_sz = std::max<vk::DeviceSize>(mem_req.size, static_cast<vk::DeviceSize>(size));
+        try {
+            buf->device_memory = device->device.allocateMemory({ alloc_sz, mem_idx, &import_info });
+        } catch (const vk::SystemError&) {
+            ::close(dup_fd);
+            device->device.destroyBuffer(buf->buffer);
+            ggml_fs_dmabuf_free(fs_handle);
+            return nullptr;
+        }
+
+        buf->memory_property_flags = mem_props.memoryTypes[mem_idx].propertyFlags |
+                                     vk::MemoryPropertyFlagBits::eHostVisible |
+                                     vk::MemoryPropertyFlagBits::eHostCoherent;
+        buf->ptr                   = cpu_ptr;
+        buf->fs_dmabuf_handle      = fs_handle;
+        device->device.bindBufferMemory(buf->buffer, buf->device_memory, 0);
+        buf->device                = device;
+        buf->size                  = size;
+        if (device->buffer_device_address) {
+            const vk::BufferDeviceAddressInfo addressInfo(buf->buffer);
+            buf->bda_addr = device->device.getBufferAddress(addressInfo);
+        }
+        device->memory_logger->log_allocation(buf, size);
+        return buf;
+    } catch (const vk::SystemError&) {
+        if (buf->buffer) {
+            device->device.destroyBuffer(buf->buffer);
+        }
+        ggml_fs_dmabuf_free(fs_handle);
+        return nullptr;
+    }
+}
+#endif
+
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
+#if defined(__linux__)
+    if (ggml_fs_dmabuf_enabled() && device->external_memory_dmabuf && size > 0 && size <= ggml_fs_dmabuf_max_bytes()) {
+        vk_buffer dmabuf = ggml_vk_create_buffer_dmabuf(device, size);
+        if (dmabuf != nullptr) {
+            return dmabuf;
+        }
+    }
+#endif
     vk_buffer buf;
     try {
         if (device->prefer_host_memory) {
@@ -225,10 +353,18 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
                                                        vk::MemoryPropertyFlagBits::eDeviceLocal});
         } else if (device->uma) {
             // On UMA, prefer host-visible memory so direct tensor borrowing works.
-            // If unavailable, fall back to device-local memory.
-            buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
-                                                       vk::MemoryPropertyFlagBits::eDeviceLocal,
-                                                       vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+            // When freesched DMA-BUF hybrid mode is enabled, also prefer HostCached so
+            // EdgeTPU/CPU readers pack/read shared UMA weights at cached DRAM bandwidth.
+            if (ggml_fs_dmabuf_enabled()) {
+                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                                                           vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                           vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                                           vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+            } else {
+                buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal | vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent,
+                                                           vk::MemoryPropertyFlagBits::eDeviceLocal,
+                                                           vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+            }
         } else if (!device->rebar || device->disable_host_visible_vidmem) {
             if (device->allow_sysmem_fallback) {
                 buf = ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal,
@@ -607,12 +743,18 @@ void ggml_vk_buffer_write_2d(vk_buffer& dst, size_t offset, const void * src, si
     if(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
         GGML_ASSERT(dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
+        if (dst->fs_dmabuf_handle) {
+            ggml_fs_dmabuf_cpu_sync(dst->fs_dmabuf_handle, true, true);
+        }
         if (width == spitch && width == dpitch) {
             memcpy((uint8_t *)dst->ptr + offset, src, width * height);
         } else {
             for (size_t i = 0; i < height; i++) {
                 memcpy((uint8_t *)dst->ptr + offset + i * dpitch, (const uint8_t *) src + i * spitch, width);
             }
+        }
+        if (dst->fs_dmabuf_handle) {
+            ggml_fs_dmabuf_cpu_sync(dst->fs_dmabuf_handle, true, false);
         }
     } else {
         std::lock_guard<std::recursive_mutex> guard(dst->device->mutex);
@@ -735,12 +877,18 @@ void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t sp
             {}, {});
         ggml_vk_submit_sync(src->device, subctx);
 
+        if (src->fs_dmabuf_handle) {
+            ggml_fs_dmabuf_cpu_sync(src->fs_dmabuf_handle, false, true);
+        }
         if (width == spitch && width == dpitch) {
             memcpy(dst, (const uint8_t *) src->ptr + offset, width * height);
         } else {
             for (size_t i = 0; i < height; i++) {
                 memcpy((uint8_t *) dst + i * dpitch, (const uint8_t *) src->ptr + offset + i * spitch, width);
             }
+        }
+        if (src->fs_dmabuf_handle) {
+            ggml_fs_dmabuf_cpu_sync(src->fs_dmabuf_handle, false, false);
         }
     } else {
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
@@ -791,7 +939,7 @@ void ggml_vk_buffer_memset_async(vk_context& ctx, vk_buffer& dst, size_t offset,
     VK_LOG_DEBUG("ggml_vk_buffer_memset_async(" << offset << ", " << c << ", " << size << ")");
 
     if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
-        dst->device->uma) {
+        dst->device->uma && !dst->fs_dmabuf_handle) {
         deferred_memset((uint8_t*)dst->ptr + offset, c, size, &ctx->memsets);
         return;
     }
@@ -805,7 +953,13 @@ void ggml_vk_buffer_memset(vk_buffer& dst, size_t offset, uint32_t c, size_t siz
 
     if (dst->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible &&
         dst->device->uma) {
+        if (dst->fs_dmabuf_handle) {
+            ggml_fs_dmabuf_cpu_sync(dst->fs_dmabuf_handle, true, true);
+        }
         memset((uint8_t*)dst->ptr + offset, c, size);
+        if (dst->fs_dmabuf_handle) {
+            ggml_fs_dmabuf_cpu_sync(dst->fs_dmabuf_handle, true, false);
+        }
         return;
     }
 
@@ -927,7 +1081,13 @@ void ggml_vk_buffer_write_n(const vk_buffer_region * regions, size_t n) {
         }
         if (r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) {
             GGML_ASSERT(r.buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
+            if (r.buf->fs_dmabuf_handle) {
+                ggml_fs_dmabuf_cpu_sync(r.buf->fs_dmabuf_handle, true, true);
+            }
             memcpy((uint8_t *) r.buf->ptr + r.offset, r.host, r.size);
+            if (r.buf->fs_dmabuf_handle) {
+                ggml_fs_dmabuf_cpu_sync(r.buf->fs_dmabuf_handle, true, false);
+            }
             continue;
         }
         GGML_ASSERT(pending.empty() || r.buf->device == pending[0].buf->device);
@@ -993,7 +1153,13 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
         ggml_vk_submit_sync(device, subctx);
 
         for (const auto & r : direct) {
+            if (r.buf->fs_dmabuf_handle) {
+                ggml_fs_dmabuf_cpu_sync(r.buf->fs_dmabuf_handle, false, true);
+            }
             memcpy(r.host, (const uint8_t *) r.buf->ptr + r.offset, r.size);
+            if (r.buf->fs_dmabuf_handle) {
+                ggml_fs_dmabuf_cpu_sync(r.buf->fs_dmabuf_handle, false, false);
+            }
         }
     }
 
