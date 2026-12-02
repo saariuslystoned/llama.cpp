@@ -7973,14 +7973,18 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         stride_batch_y = src1->nb[0] / ggml_type_size(src1->type);
     }
 
-    const uint32_t max_groups_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t wg_denom_x = dmmv->wg_denoms[0];
+    const uint32_t max_groups_x = std::min(ctx->device->properties.limits.maxComputeWorkGroupCount[0],
+                                           std::numeric_limits<uint32_t>::max() / wg_denom_x);
+    const uint64_t total_wg_x = CEIL_DIV(ne01, (uint64_t)wg_denom_x);
 
     uint32_t groups_x = ne01;
     uint32_t groups_z = 1;
 
-    if (ne01 > max_groups_x) {
-        groups_z = 64;
-        groups_x = CEIL_DIV(groups_x, groups_z);
+    if (total_wg_x > max_groups_x) {
+        groups_z = (uint32_t)CEIL_DIV(total_wg_x, (uint64_t)max_groups_x);
+        GGML_ASSERT(groups_z <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+        groups_x = (uint32_t)(CEIL_DIV(total_wg_x, (uint64_t)groups_z) * wg_denom_x);
     }
 
     uint32_t fusion_flags = 0;
@@ -9096,14 +9100,18 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         stride_batch_y = src1->nb[2] / ggml_type_size(src1->type);
     }
 
-    const uint32_t max_groups_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    const uint32_t wg_denom_x = dmmv->wg_denoms[0];
+    const uint32_t max_groups_x = std::min(ctx->device->properties.limits.maxComputeWorkGroupCount[0],
+                                           std::numeric_limits<uint32_t>::max() / wg_denom_x);
+    const uint64_t total_wg_x = CEIL_DIV(ne01, (uint64_t)wg_denom_x);
 
     uint32_t groups_x = ne01;
     uint32_t groups_z = 1;
 
-    if (ne01 > max_groups_x) {
-        groups_z = 64;
-        groups_x = CEIL_DIV(groups_x, groups_z);
+    if (total_wg_x > max_groups_x) {
+        groups_z = (uint32_t)CEIL_DIV(total_wg_x, (uint64_t)max_groups_x);
+        GGML_ASSERT(groups_z <= ctx->device->properties.limits.maxComputeWorkGroupCount[2]);
+        groups_x = (uint32_t)(CEIL_DIV(total_wg_x, (uint64_t)groups_z) * wg_denom_x);
     }
 
     uint32_t fusion_flags = 0;
