@@ -4977,10 +4977,18 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         if (GGML_VK_FORCE_MAX_ALLOCATION_SIZE != nullptr) {
             device->max_memory_allocation_size = std::stoull(GGML_VK_FORCE_MAX_ALLOCATION_SIZE);
-        } else if (maintenance4_support) {
-            device->max_memory_allocation_size = std::min(props3.maxMemoryAllocationSize, props4.maxBufferSize);
         } else {
-            device->max_memory_allocation_size = props3.maxMemoryAllocationSize;
+            if (maintenance4_support) {
+                device->max_memory_allocation_size = std::min(props3.maxMemoryAllocationSize, props4.maxBufferSize);
+            } else {
+                device->max_memory_allocation_size = props3.maxMemoryAllocationSize;
+            }
+            if (device->vendor_id == VK_VENDOR_ID_IMG) {
+                // Keep default PowerVR device allocations <= 512 MiB to avoid
+                // 1 GiB page-catalog boundary issues on unpatched Linux DRM
+                // powervr kernels and reduce mobile UMA fragmentation.
+                device->max_memory_allocation_size = std::min<uint64_t>(device->max_memory_allocation_size, 512ULL * 1024 * 1024);
+            }
         }
 
         const char* GGML_VK_FORCE_MAX_BUFFER_SIZE = getenv("GGML_VK_FORCE_MAX_BUFFER_SIZE");
@@ -5690,6 +5698,7 @@ vk_device ggml_vk_get_device(size_t idx) {
                 device->mul_mat_id_s[i] = !device->coopmat_support;
                 break;
             case VK_VENDOR_ID_SAMSUNG:
+            case VK_VENDOR_ID_IMG:
                 device->mul_mat_l[i] = false;
                 device->mul_mat_m[i] = true;
                 device->mul_mat_s[i] = true;
