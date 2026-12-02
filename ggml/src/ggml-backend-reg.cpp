@@ -94,6 +94,10 @@
 #include "ggml-et.h"
 #endif
 
+#ifdef GGML_USE_EDGETPU
+#include "ggml-edgetpu.h"
+#endif
+
 namespace fs = std::filesystem;
 
 static std::string path_str(const fs::path & path) {
@@ -174,6 +178,13 @@ struct ggml_backend_registry {
 #endif
 #ifdef GGML_USE_ET
         register_backend(ggml_backend_et_reg());
+#endif
+#ifdef GGML_USE_EDGETPU
+        if (getenv("GGML_DISABLE_EDGETPU") == nullptr) {
+            register_backend(ggml_backend_edgetpu_reg());
+        } else {
+            GGML_LOG_DEBUG("EDGETPU backend disabled by GGML_DISABLE_EDGETPU environment variable\n");
+        }
 #endif
 #ifdef GGML_USE_CPU
         register_backend(ggml_backend_cpu_reg());
