@@ -15160,6 +15160,15 @@ static void ggml_backend_vk_host_buffer_free_buffer(ggml_backend_buffer_t buffer
 static ggml_backend_buffer_t ggml_backend_vk_host_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
     VK_LOG_MEMORY("ggml_backend_vk_host_buffer_type_alloc_buffer(" << size << ")");
 
+    if (ggml_fs_dmabuf_enabled()) {
+        // On UMA DMA-BUF hybrid paths, Vulkan device buffers are already directly
+        // host-visible and CPU-cached with explicit DMA_BUF_IOCTL_SYNC coherence.
+        // Use standard CPU-cached RAM for host-side compute/staging buffers so
+        // CPU/EdgeTPU decode never touches uncached write-combine mappings or
+        // bypasses DMA-BUF cache maintenance.
+        return ggml_backend_buft_alloc_buffer(ggml_backend_cpu_buffer_type(), size);
+    }
+
     size += 32;  // Behave like the CPU buffer type
     void * ptr = ggml_vk_host_malloc(size);
     if (ptr == nullptr) {

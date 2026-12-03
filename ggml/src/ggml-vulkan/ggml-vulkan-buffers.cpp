@@ -317,7 +317,8 @@ static vk_buffer ggml_vk_create_buffer_dmabuf(vk_device& device, size_t size) {
 
         buf->memory_property_flags = mem_props.memoryTypes[mem_idx].propertyFlags |
                                      vk::MemoryPropertyFlagBits::eHostVisible |
-                                     vk::MemoryPropertyFlagBits::eHostCoherent;
+                                     vk::MemoryPropertyFlagBits::eHostCoherent |
+                                     vk::MemoryPropertyFlagBits::eHostCached;
         buf->ptr                   = cpu_ptr;
         buf->fs_dmabuf_handle      = fs_handle;
         device->device.bindBufferMemory(buf->buffer, buf->device_memory, 0);
@@ -443,19 +444,12 @@ void * ggml_vk_host_malloc(size_t size) {
 
     vk_device dev0 = ggml_vk_get_device(0);
     vk_buffer buf;
-#if defined(__linux__)
-    if (ggml_fs_dmabuf_enabled() && dev0->external_memory_dmabuf && size > 0 && size <= ggml_fs_dmabuf_max_bytes()) {
-        buf = ggml_vk_create_buffer_dmabuf(dev0, size);
-    }
-#endif
-    if (buf == nullptr) {
-        try {
-            buf = ggml_vk_create_buffer(dev0, size,
-                {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
-                 vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
-        } catch (vk::SystemError&) {
-            return nullptr;
-        }
+    try {
+        buf = ggml_vk_create_buffer(dev0, size,
+            {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+             vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent});
+    } catch (vk::SystemError&) {
+        return nullptr;
     }
 
     if (!(buf->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible)) {
@@ -1176,11 +1170,12 @@ void ggml_vk_buffer_read_n(const vk_buffer_region * regions, size_t n) {
         }
 
         for (const auto & r : direct) {
-            if (r.buf->fs_dmabuf_handle) {
+            const bool cpu_owned = r.buf->fs_dmabuf_handle && ggml_fs_dmabuf_is_in_tpu(r.buf->fs_dmabuf_handle);
+            if (!cpu_owned && r.buf->fs_dmabuf_handle) {
                 ggml_fs_dmabuf_cpu_sync(r.buf->fs_dmabuf_handle, false, true);
             }
             memcpy(r.host, (const uint8_t *) r.buf->ptr + r.offset, r.size);
-            if (r.buf->fs_dmabuf_handle) {
+            if (!cpu_owned && r.buf->fs_dmabuf_handle) {
                 ggml_fs_dmabuf_cpu_sync(r.buf->fs_dmabuf_handle, false, false);
             }
         }
