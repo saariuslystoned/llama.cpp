@@ -1862,6 +1862,11 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
+        struct fs_batch_tokens_guard {
+            explicit fs_batch_tokens_guard(int64_t n) { ggml_fs_set_cur_batch_tokens(n); }
+            ~fs_batch_tokens_guard() { ggml_fs_set_cur_batch_tokens(0); }
+        } batch_guard(static_cast<int64_t>(ubatch.n_tokens));
+
         //const auto t_start_us = ggml_time_us();
 
         gf = model.build_graph(gparams);
@@ -1874,9 +1879,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
-        ggml_fs_set_cur_batch_tokens(static_cast<int64_t>(ubatch.n_tokens));
         const bool alloc_ok = ggml_backend_sched_alloc_graph(sched.get(), gf);
-        ggml_fs_set_cur_batch_tokens(0);
         if (!alloc_ok) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;

@@ -16296,8 +16296,34 @@ static int32_t find_first_set(uint32_t x) {
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     if (ggml_fs_dmabuf_enabled()) {
-        ggml_fs_dmabuf_prepare_vk();
-        ggml_fs_dmabuf_record_vk_op(static_cast<uint64_t>(cgraph->n_nodes));
+        uint64_t compute_nodes = 0;
+        auto touch_vk_tensor = [&](const struct ggml_tensor * t) {
+            if (!t || !t->data) {
+                return;
+            }
+            const struct ggml_tensor * base_t = t->view_src ? t->view_src : t;
+            if (base_t->buffer && ggml_backend_buffer_get_usage(base_t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                return;
+            }
+            void * handle = nullptr;
+            if (ggml_fs_dmabuf_lookup(base_t->data ? base_t->data : t->data, 1, nullptr, nullptr, nullptr, nullptr, &handle) && handle) {
+                ggml_fs_dmabuf_handoff(handle, 0);
+            }
+        };
+        for (int i = 0; i < cgraph->n_nodes; ++i) {
+            const struct ggml_tensor * node = cgraph->nodes[i];
+            if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_op_is_empty(node->op)) {
+                continue;
+            }
+            compute_nodes++;
+            touch_vk_tensor(node);
+            for (int j = 0; j < GGML_MAX_SRC; ++j) {
+                touch_vk_tensor(node->src[j]);
+            }
+        }
+        if (compute_nodes > 0) {
+            ggml_fs_dmabuf_record_vk_op(compute_nodes);
+        }
     }
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 

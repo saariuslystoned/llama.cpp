@@ -180,7 +180,7 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
                 return;
             }
             void * h = nullptr;
-            if (ggml_fs_dmabuf_lookup(t->data, ggml_nbytes(t), nullptr, nullptr, nullptr, nullptr, &h) && h) {
+            if (ggml_fs_dmabuf_lookup(base_t->data ? base_t->data : t->data, 1, nullptr, nullptr, nullptr, nullptr, &h) && h) {
                 ggml_fs_dmabuf_handoff(h, 1);
             }
         };

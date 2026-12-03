@@ -20,6 +20,7 @@ size_t  ggml_fs_dmabuf_max_bytes(void);
 void    ggml_fs_set_cur_batch_tokens(int64_t n_tokens);
 int64_t ggml_fs_cur_batch_tokens(void);
 void    ggml_fs_dmabuf_prepare_vk(void);
+bool    ggml_fs_dmabuf_is_in_tpu(void * handle);
 
 bool    ggml_fs_dmabuf_alloc(size_t size, void ** out_cpu_ptr, int * out_fd, void ** out_handle);
 void    ggml_fs_dmabuf_free(void * handle);

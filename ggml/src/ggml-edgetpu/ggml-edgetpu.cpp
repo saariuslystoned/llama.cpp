@@ -2303,7 +2303,8 @@ static uint64_t ensure_weight_buffer_registered(ggml_backend_edgetpu_context * c
         version = bctx->weight_version.load(std::memory_order_acquire);
     } else if (buf->buft && buf->buft->iface.get_name) {
         const char * bname = buf->buft->iface.get_name(buf->buft);
-        if (bname && std::strcmp(bname, "CPU_Mapped") == 0) {
+        if (bname && (std::strcmp(bname, "CPU_Mapped") == 0 ||
+                      (ggml_fs_dmabuf_enabled() && std::strncmp(bname, "Vulkan", 6) == 0))) {
             version = 1;
         } else {
             return 0;
@@ -2681,7 +2682,7 @@ static ggml_status ggml_backend_edgetpu_graph_compute(ggml_backend_t backend, st
                 return;
             }
             void * handle = nullptr;
-            if (ggml_fs_dmabuf_lookup(t->data, ggml_nbytes(t), nullptr, nullptr, nullptr, nullptr, &handle) && handle) {
+            if (ggml_fs_dmabuf_lookup(base_t->data ? base_t->data : t->data, 1, nullptr, nullptr, nullptr, nullptr, &handle) && handle) {
                 uint64_t iova = 0;
                 ggml_fs_dmabuf_ensure_tpu_iova(handle, ctx->ob_ctx, edgetpu_fs_map_dmabuf_cb, edgetpu_fs_unmap_dmabuf_cb, &iova);
                 ggml_fs_dmabuf_handoff(handle, 1);

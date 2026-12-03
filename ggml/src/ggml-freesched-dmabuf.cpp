@@ -153,7 +153,7 @@ size_t ggml_fs_dmabuf_max_bytes(void) {
                 return static_cast<size_t>(mb) * 1024ULL * 1024ULL;
             }
         }
-        return 256ULL * 1024ULL * 1024ULL;
+        return 1024ULL * 1024ULL * 1024ULL;
     }();
     return max_b;
 }
@@ -346,6 +346,16 @@ void ggml_fs_dmabuf_handoff(void * handle, int to_tpu) {
     }
 }
 
+bool ggml_fs_dmabuf_is_in_tpu(void * handle) {
+    if (!handle) {
+        return false;
+    }
+    auto * e = static_cast<dmabuf_entry *>(handle);
+    auto & r = reg();
+    std::lock_guard<std::mutex> lk(r.mu);
+    return e->in_tpu;
+}
+
 void ggml_fs_dmabuf_cpu_sync(void * handle, bool write, bool start) {
     if (!handle) {
         return;
@@ -354,6 +364,9 @@ void ggml_fs_dmabuf_cpu_sync(void * handle, bool write, bool start) {
     auto * e = static_cast<dmabuf_entry *>(handle);
     auto & r = reg();
     std::lock_guard<std::mutex> lk(r.mu);
+    if (e->in_tpu) {
+        return;
+    }
     if (r.fs_ctx && e->fs_buf) {
         const uint32_t dir  = write ? FS_DMA_SYNC_WRITE : FS_DMA_SYNC_READ;
         const uint32_t edge = start ? FS_DMA_SYNC_START : FS_DMA_SYNC_END;
