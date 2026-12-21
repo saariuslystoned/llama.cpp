@@ -1,7 +1,7 @@
 # llama.cpp for FreeTPU Accelerator
 
 > [!WARNING]
-> **Precision & quality loss:** The FreeTPU backend currently supports `F32` matrix multiplication by downscaling to `INT8`. This causes noticeable quality degradation, compared to running it on the CPU. If possible, use an INT8-native model to reduce the quality degradation.
+> **Precision & quality loss:** `F32` `MUL_MAT` ops offloaded to FreeTPU are dynamically quantized to `INT8`, which causes noticeable quality degradation compared to running on the CPU. Prefer `Q8_0` models to match native `INT8` weights.
 
 ## Background
 
@@ -9,19 +9,21 @@ The FreeTPU backend offloads supported GGML operations to Google Tensor EdgeTPU 
 
 ## Hardware Support
 
-| Hardware         | Status    | Verified                                      |
-| ---------------- | --------- | --------------------------------------------- |
-| Google Tensor G5 | Supported | Pixel 10 Pro Fold (Linux arm64, `libfreetpu`) |
+| Hardware         | Status    | Verified                                          |
+| ---------------- | --------- | ------------------------------------------------- |
+| Google Tensor G5 | Supported | Pixel 10 Pro Fold (Linux arm64, `libfreetpu`)     |
+| Google Tensor G6 | Supported | Pixel 11 Pro XL (Android arm64, `libfreetpu`)     |
 
-Requires `/dev/edgetpu-soc`, `/dev/dma_heap/system`, and the Tensor G5 DIVE interpreter binary (`dive_interp_rv64.bin`, discoverable via `FREETPU_DIVE_INTERP_PATH` or standard firmware paths). If the device is unavailable, `FreeTPU` reports 0 devices and `llama.cpp` falls back to CPU.
+Requires `/dev/edgetpu-soc`, `/dev/dma_heap/system`, and the target-matched DIVE interpreter binary (`dive_interp_rv64.bin`, discoverable via `FREETPU_DIVE_INTERP_PATH` or standard firmware paths). If the device is unavailable, `FreeTPU` reports 0 devices and `llama.cpp` falls back to CPU.
 
 ## Data Types Supported
 
-| Data Type | Status    | Notes                                                   |
-| --------- | --------- | ------------------------------------------------------- |
-| F32       | Supported | `MUL_MAT` only; dynamically quantized to `Q8_0` / `INT8` on hardware |
+| Data Type | Status    | Notes                                                               |
+| --------- | --------- | ------------------------------------------------------------------- |
+| Q8_0      | Supported | `MUL_MAT` (`src0=Q8_0`, `src1=F32\|Q8_0`, `dst=F32`, `M >= 1`) with persistent immutable weight caching and consecutive sibling batching |
+| F32       | Supported | `MUL_MAT` only (`M >= 16`); dynamically quantized to `Q8_0` / `INT8` |
 
-Quantized weight formats (`Q8_0`, `Q4_0`, `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) are already supported in `libfreetpu` (with activation outlier peeling) and are planned next for `ggml-freetpu`.
+Additional quantized weight formats (`Q4_0`, `Q4_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`) are already supported in `libfreetpu` and can be added in follow-up PRs.
 
 ## CMake Options
 
