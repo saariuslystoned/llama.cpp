@@ -95,8 +95,10 @@ layout (constant_id = 9) const uint TK = 1;  // Only needed for coopmat
 layout (constant_id = 10) const uint WARP = 32;
 // Use the mixed signedness dot product, for devices that accelerate only that one
 layout (constant_id = 11) const bool MMQ_SUDOT = false;
+// Use the unsigned dot product, for devices that accelerate only that one. MMQ_SUDOT must be set too.
+layout (constant_id = 12) const bool MMQ_UDOT = false;
 #ifndef MUL_MAT_ID
-layout (constant_id = 12) const bool MMQ_N_FIRST = false;
+layout (constant_id = 13) const bool MMQ_N_FIRST = false;
 #endif
 
 #define BK 32
@@ -117,6 +119,8 @@ shared block_b_cache buf_b[BN * BK_STEP];
 // Register cache
 block_a_cache cache_a[WMITER * TM];
 block_b_cache cache_b;
+// MMQ_UDOT gives the B quants a bias of 128. These are the values that remove it, for each half of the A blocks.
+ivec2 cache_a_bias[WMITER * TM];
 
 #if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4) || defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
 // These quants are signed. MMQ_SUDOT gives them a bias and uses the sum of each half of the q8_1 block to remove it.
@@ -269,6 +273,9 @@ void main() {
                     const uint buf_ib = warp_r * WM + wsir * WSUBM + tiwr * TM + cr;
 
                     block_a_to_registers(reg_ib, k_step * BM + buf_ib);
+                    if (MMQ_UDOT) {
+                        block_a_bias_to_registers(reg_ib);
+                    }
                 }
             }
 
