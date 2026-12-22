@@ -868,6 +868,7 @@ struct vk_device_struct {
     bool integer_dot_product;
     // Which 4x8 bit packed integer dot products are accelerated
     bool integer_dot_signed {};
+    uint32_t p021_rows {1};
     bool integer_dot_mixed {};
     bool integer_dot_unsigned {};
     // 0: default, 1: force mmvq, -1: disable mmvq

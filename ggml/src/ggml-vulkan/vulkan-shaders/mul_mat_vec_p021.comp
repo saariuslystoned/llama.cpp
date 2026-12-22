@@ -31,7 +31,78 @@ layout (push_constant) uniform parameter
 shared FLOAT_TYPE tmp[8][BLOCK_SIZE];
 #endif
 
+// rows of A per workgroup, only with USE_SUBGROUP_ADD
+layout(constant_id = 2) const uint NUM_ROWS = 1;
+
+#if USE_SUBGROUP_ADD
+void main_rows() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint channel_x = gqa_ratio > 1 ? gl_WorkGroupID.z : gl_WorkGroupID.z / (p.nchannels_y / p.nchannels_x);
+    const uint channel = gl_WorkGroupID.z * gqa_ratio;
+    const bool is_aligned = (p.ncols_x % 4) == 0 && (p.nchannels_x % 4) == 0;
+
+    FLOAT_TYPE temp[NUM_ROWS * gqa_ratio];
+    [[unroll]] for (uint i = 0; i < NUM_ROWS * gqa_ratio; ++i) {
+        temp[i] = FLOAT_TYPE(0.0f);
+    }
+
+    if (is_aligned) {
+        for (uint col = 4 * tid; col < p.ncols_x; col += 4 * BLOCK_SIZE) {
+            vec4 bv[gqa_ratio];
+            [[unroll]] for (uint c = 0; c < gqa_ratio; ++c) {
+                bv[c] = data_b_v4[((channel + c) * p.ncols_x + col) / 4];
+            }
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                const uint row = gl_WorkGroupID.y * NUM_ROWS + r;
+                if (row < p.nrows_x) {
+                    const vec4 av = vec4(data_a_v4[((row * p.nchannels_x + channel_x) * p.ncols_x + col) / 4]);
+                    [[unroll]] for (uint c = 0; c < gqa_ratio; ++c) {
+                        temp[r * gqa_ratio + c] += dot(av, bv[c]);
+                    }
+                }
+            }
+        }
+    } else {
+        for (uint col = tid; col < p.ncols_x; col += BLOCK_SIZE) {
+            [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+                const uint row = gl_WorkGroupID.y * NUM_ROWS + r;
+                if (row < p.nrows_x) {
+                    const FLOAT_TYPE xi = FLOAT_TYPE(data_a[(row * p.nchannels_x + channel_x) * p.ncols_x + col]);
+                    [[unroll]] for (uint c = 0; c < gqa_ratio; ++c) {
+                        temp[r * gqa_ratio + c] = fma(xi, FLOAT_TYPE(data_b[(channel + c) * p.ncols_x + col]), temp[r * gqa_ratio + c]);
+                    }
+                }
+            }
+        }
+    }
+
+    [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+        const uint row = gl_WorkGroupID.y * NUM_ROWS + r;
+        [[unroll]] for (uint c = 0; c < gqa_ratio; ++c) {
+            FLOAT_TYPE sum = subgroupAdd(temp[r * gqa_ratio + c]);
+            if (tid == r * gqa_ratio + c && row < p.nrows_x) {
+                const uint idst = (channel + c) * p.nrows_x + row;
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
+                    sum += FLOAT_TYPE(data_fuse0[idst]);
+                }
+                if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
+                    sum += FLOAT_TYPE(data_fuse1[idst]);
+                }
+                data_d[idst] = sum;
+            }
+        }
+    }
+}
+#endif
+
 void main() {
+#if USE_SUBGROUP_ADD
+    if (NUM_ROWS > 1) {
+        main_rows();
+        return;
+    }
+#endif
+
     const uint tid = gl_LocalInvocationID.x;
     const uint row_x = gl_GlobalInvocationID.y;
 

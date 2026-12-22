@@ -4,6 +4,32 @@
 
 #include "types.glsl"
 
+// Use the unsigned dot product, for devices that accelerate only that one. The B quants get a bias of 128
+// when they are loaded.
+layout (constant_id = 4) const bool MMVQ_UDOT = false;
+
+int32_t mmvq_load_b(const int32_t b) {
+    return MMVQ_UDOT ? b ^ int32_t(0x80808080) : b;
+}
+
+// Dot product for A quants in the range 0 to 127
+int32_t mmvq_dot_u(const int32_t a, const int32_t b) {
+    if (MMVQ_UDOT) {
+        // sum(a * b) = sum(a * (b + 128)) - 128 * sum(a)
+        return int32_t(dotPacked4x8EXT(uint32_t(a), uint32_t(b))) - int32_t(dotPacked4x8EXT(uint32_t(a), 0x80808080u));
+    }
+    return dotPacked4x8EXT(a, b);
+}
+
+// Dot product for signed A quants
+int32_t mmvq_dot_s(const int32_t a, const int32_t b) {
+    if (MMVQ_UDOT) {
+        // With a bias of 128 for A as well, 128 * sum(b) has to be removed too. It is the same for all rows.
+        return mmvq_dot_u(a ^ int32_t(0x80808080), b) - (int32_t(dotPacked4x8EXT(uint32_t(b), 0x80808080u)) - 4 * 128 * 128);
+    }
+    return dotPacked4x8EXT(a, b);
+}
+
 #if defined(DATA_A_Q2_0)
 FLOAT_TYPE get_dm(uint ib) {
     return FLOAT_TYPE(data_a[ib / 2].d);
@@ -169,10 +195,10 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
 
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
-    q_sum += dotPacked4x8EXT(t.qs.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(t.qs.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(t.qs.w, cache_b_qs[3]);
+    q_sum += mmvq_dot_u(t.qs.x, cache_b_qs[0]);
+    q_sum += mmvq_dot_u(t.qs.y, cache_b_qs[1]);
+    q_sum += mmvq_dot_u(t.qs.z, cache_b_qs[2]);
+    q_sum += mmvq_dot_u(t.qs.w, cache_b_qs[3]);
 
     // 16 quants per call => divide sums by 32/16 = 2
     return mul_q8_1(q_sum, t.dm, cache_b_ds, 2);
@@ -208,8 +234,13 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
 
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
-    q_sum += dotPacked4x8EXT(t.qs0, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs1, cache_b_qs[1]);
+#if defined(DATA_A_Q8_0) || defined(DATA_A_MXFP4)
+    q_sum += mmvq_dot_s(t.qs0, cache_b_qs[0]);
+    q_sum += mmvq_dot_s(t.qs1, cache_b_qs[1]);
+#else
+    q_sum += mmvq_dot_u(t.qs0, cache_b_qs[0]);
+    q_sum += mmvq_dot_u(t.qs1, cache_b_qs[1]);
+#endif
 
     // 2 quants per call => divide sums by 8/2 = 4
     return mul_q8_1(q_sum, t.dm, cache_b_ds, 4);
@@ -255,17 +286,17 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
 
     const int32_t scale_m = int32_t(t.scale >> 4) * 0x01010101; // Duplicate 8-bit value across 32-bits.
 
-    sum_d += dotPacked4x8EXT(t.qs.x, cache_b_qs[0]) * (t.scale & 0xF);
-    sum_m += dotPacked4x8EXT(scale_m, cache_b_qs[0]);
+    sum_d += mmvq_dot_u(t.qs.x, cache_b_qs[0]) * (t.scale & 0xF);
+    sum_m += mmvq_dot_u(scale_m, cache_b_qs[0]);
 
-    sum_d += dotPacked4x8EXT(t.qs.y, cache_b_qs[1]) * (t.scale & 0xF);
-    sum_m += dotPacked4x8EXT(scale_m, cache_b_qs[1]);
+    sum_d += mmvq_dot_u(t.qs.y, cache_b_qs[1]) * (t.scale & 0xF);
+    sum_m += mmvq_dot_u(scale_m, cache_b_qs[1]);
 
-    sum_d += dotPacked4x8EXT(t.qs.z, cache_b_qs[2]) * (t.scale & 0xF);
-    sum_m += dotPacked4x8EXT(scale_m, cache_b_qs[2]);
+    sum_d += mmvq_dot_u(t.qs.z, cache_b_qs[2]) * (t.scale & 0xF);
+    sum_m += mmvq_dot_u(scale_m, cache_b_qs[2]);
 
-    sum_d += dotPacked4x8EXT(t.qs.w, cache_b_qs[3]) * (t.scale & 0xF);
-    sum_m += dotPacked4x8EXT(scale_m, cache_b_qs[3]);
+    sum_d += mmvq_dot_u(t.qs.w, cache_b_qs[3]) * (t.scale & 0xF);
+    sum_m += mmvq_dot_u(scale_m, cache_b_qs[3]);
 
     return FLOAT_TYPE(float(cache_b_ds.x) * (float(t.dm.x) * float(sum_d) - float(t.dm.y) * float(sum_m)));
 }
@@ -339,10 +370,10 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
 
-    q_sum += dotPacked4x8EXT(t.qs.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(t.qs.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(t.qs.w, cache_b_qs[3]);
+    q_sum += mmvq_dot_s(t.qs.x, cache_b_qs[0]);
+    q_sum += mmvq_dot_s(t.qs.y, cache_b_qs[1]);
+    q_sum += mmvq_dot_s(t.qs.z, cache_b_qs[2]);
+    q_sum += mmvq_dot_s(t.qs.w, cache_b_qs[3]);
 
     return FLOAT_TYPE(float(cache_b_ds.x) * t.d_scale * float(q_sum));
 }
@@ -415,10 +446,10 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
 
-    q_sum += dotPacked4x8EXT(t.qs.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(t.qs.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(t.qs.w, cache_b_qs[3]);
+    q_sum += mmvq_dot_u(t.qs.x, cache_b_qs[0]);
+    q_sum += mmvq_dot_u(t.qs.y, cache_b_qs[1]);
+    q_sum += mmvq_dot_u(t.qs.z, cache_b_qs[2]);
+    q_sum += mmvq_dot_u(t.qs.w, cache_b_qs[3]);
 
     return FLOAT_TYPE(float(cache_b_ds.x) * float(t.dm_scale.x) * float(q_sum) - float(t.dm_scale.y) * float(cache_b_ds.y / 2));
 }
@@ -489,10 +520,10 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
 
-    q_sum += dotPacked4x8EXT(t.qs.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(t.qs.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(t.qs.w, cache_b_qs[3]);
+    q_sum += mmvq_dot_s(t.qs.x, cache_b_qs[0]);
+    q_sum += mmvq_dot_s(t.qs.y, cache_b_qs[1]);
+    q_sum += mmvq_dot_s(t.qs.z, cache_b_qs[2]);
+    q_sum += mmvq_dot_s(t.qs.w, cache_b_qs[3]);
 
     return FLOAT_TYPE(float(cache_b_ds.x) * float(t.d_scale) * float(q_sum));
 }
@@ -528,14 +559,14 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
     const i32vec2 qs_a2 = iq4nl_to_i8x8(t.qs.z);
     const i32vec2 qs_a3 = iq4nl_to_i8x8(t.qs.w);
 
-    q_sum += dotPacked4x8EXT(qs_a0.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(qs_a0.y, cache_b_qs[4]);
-    q_sum += dotPacked4x8EXT(qs_a1.x, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(qs_a1.y, cache_b_qs[5]);
-    q_sum += dotPacked4x8EXT(qs_a2.x, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(qs_a2.y, cache_b_qs[6]);
-    q_sum += dotPacked4x8EXT(qs_a3.x, cache_b_qs[3]);
-    q_sum += dotPacked4x8EXT(qs_a3.y, cache_b_qs[7]);
+    q_sum += mmvq_dot_s(qs_a0.x, cache_b_qs[0]);
+    q_sum += mmvq_dot_s(qs_a0.y, cache_b_qs[4]);
+    q_sum += mmvq_dot_s(qs_a1.x, cache_b_qs[1]);
+    q_sum += mmvq_dot_s(qs_a1.y, cache_b_qs[5]);
+    q_sum += mmvq_dot_s(qs_a2.x, cache_b_qs[2]);
+    q_sum += mmvq_dot_s(qs_a2.y, cache_b_qs[6]);
+    q_sum += mmvq_dot_s(qs_a3.x, cache_b_qs[3]);
+    q_sum += mmvq_dot_s(qs_a3.y, cache_b_qs[7]);
 
     return FLOAT_TYPE(float(cache_b_ds.x) * t.d * float(q_sum));
 }
@@ -607,14 +638,14 @@ a_tile load_a_tile(const uint ib_a, const uint iqs) {
 FLOAT_TYPE dot_a_tile(const a_tile t) {
     int32_t q_sum = 0;
 
-    q_sum += dotPacked4x8EXT(t.qs0.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(t.qs0.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(t.qs0.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(t.qs0.w, cache_b_qs[3]);
-    q_sum += dotPacked4x8EXT(t.qs1.x, cache_b_qs[4]);
-    q_sum += dotPacked4x8EXT(t.qs1.y, cache_b_qs[5]);
-    q_sum += dotPacked4x8EXT(t.qs1.z, cache_b_qs[6]);
-    q_sum += dotPacked4x8EXT(t.qs1.w, cache_b_qs[7]);
+    q_sum += mmvq_dot_u(t.qs0.x, cache_b_qs[0]);
+    q_sum += mmvq_dot_u(t.qs0.y, cache_b_qs[1]);
+    q_sum += mmvq_dot_u(t.qs0.z, cache_b_qs[2]);
+    q_sum += mmvq_dot_u(t.qs0.w, cache_b_qs[3]);
+    q_sum += mmvq_dot_u(t.qs1.x, cache_b_qs[4]);
+    q_sum += mmvq_dot_u(t.qs1.y, cache_b_qs[5]);
+    q_sum += mmvq_dot_u(t.qs1.z, cache_b_qs[6]);
+    q_sum += mmvq_dot_u(t.qs1.w, cache_b_qs[7]);
 
     return FLOAT_TYPE(float(cache_b_ds.x) * float(t.dm.x) * float(q_sum) + float(t.dm.y) * float(cache_b_ds.y));
 }
@@ -665,12 +696,12 @@ FLOAT_TYPE dot_a_tile(const a_tile t) {
         const float delta = (((t.qh16 >> (4 * l)) & 8) != 0) ? -IQ1M_DELTA : IQ1M_DELTA;
 
         int32_t q_sum = 0;
-        q_sum += dotPacked4x8EXT((grid >> 0) & 0x0F0F0F0F, cache_b_qs[2 * l + 0]);
-        q_sum += dotPacked4x8EXT((grid >> 4) & 0x0F0F0F0F, cache_b_qs[2 * l + 1]);
+        q_sum += mmvq_dot_u((grid >> 0) & 0x0F0F0F0F, cache_b_qs[2 * l + 0]);
+        q_sum += mmvq_dot_u((grid >> 4) & 0x0F0F0F0F, cache_b_qs[2 * l + 1]);
 
         int32_t y_sum = 0;
-        y_sum += dotPacked4x8EXT(int(0x01010101), cache_b_qs[2 * l + 0]);
-        y_sum += dotPacked4x8EXT(int(0x01010101), cache_b_qs[2 * l + 1]);
+        y_sum += mmvq_dot_u(int(0x01010101), cache_b_qs[2 * l + 0]);
+        y_sum += mmvq_dot_u(int(0x01010101), cache_b_qs[2 * l + 1]);
 
         // the -1 cancels out the bias in iq1s_grid_gpu
         sum += dl * (q_sum + y_sum * (delta - 1));

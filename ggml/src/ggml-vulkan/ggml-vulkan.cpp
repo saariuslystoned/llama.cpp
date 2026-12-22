@@ -2031,6 +2031,17 @@ static bool ggml_vk_mmq_use_udot(const vk_device& device) {
     return ggml_vk_mmq_use_sudot(device) && !device->integer_dot_mixed;
 }
 
+// MMVQ uses unsigned quants (MMVQ_UDOT) when only the unsigned dot product is accelerated.
+// On PowerVR it is faster with Mesa and slower with the proprietary driver. Not measured on other devices.
+static bool ggml_vk_mmvq_use_udot(const vk_device& device) {
+    return device->vendor_id == VK_VENDOR_ID_IMAGINATION && device->driver_id != vk::DriverId::eImaginationProprietary &&
+           ggml_vk_mmq_use_udot(device);
+}
+
+static bool ggml_vk_mmvq_supported(const vk_device& device, bool mul_mat_id) {
+    return device->integer_dot_signed || (!mul_mat_id && ggml_vk_mmvq_use_udot(device));
+}
+
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
 
     // FLOAT_TYPE in the shader is float16_t with fp16 support, otherwise float.
@@ -4092,10 +4103,20 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                     // Four rows can be slower for these quants on the AMD proprietary driver.
                     const bool use_default_rows = rdna4_amd_prop &&
                         (shader.type == GGML_TYPE_Q3_K || shader.type == GGML_TYPE_Q5_K || shader.type == GGML_TYPE_IQ4_XS);
-                    const uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+                    uint32_t rows = use_four_rows && !use_default_rows ? 4u : shader.default_rows;
+
+                    // PowerVR hides memory latency with resident workgroups, and their number depends on the registers
+                    // per invocation. Split the workgroup into groups of rows to get more rows with few registers.
+                    uint32_t row_groups = 1;
+                    if (ggml_vk_mmvq_use_udot(device) && w == DMMV_WG_SIZE_SUBGROUP && i == 0 && wg_size_subgroup_int == 128) {
+                        rows = 8;
+                        row_groups = shader.type == GGML_TYPE_Q6_K ? 4 :
+                                     (shader.type == GGML_TYPE_Q4_0 || shader.type == GGML_TYPE_Q4_1 || shader.type == GGML_TYPE_Q5_0 ||
+                                      shader.type == GGML_TYPE_Q5_1 || shader.type == GGML_TYPE_Q8_0 || shader.type == GGML_TYPE_MXFP4) ? 2 : 8;
+                    }
 
                     create_mat_vec_pipelines(device->pipeline_dequant_mul_mat_vec_q8_1[w][shader.type][i], shader.variants, mul_mat_vec_num_bindings,
-                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1}, true, use_subgroups, subgroup_size_int);
+                                             sizeof(vk_mat_vec_push_constants), {rows, 1, 1}, {wg_size_subgroup_int, rows, i+1, 0, ggml_vk_mmvq_use_udot(device) ? 1u : 0u, row_groups}, true, use_subgroups, subgroup_size_int);
                 }
             }
         }
@@ -4422,9 +4443,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
+    device->p021_rows = ggml_vk_mmvq_use_udot(device) && device->subgroup_arithmetic && device->subgroup_require_full_support ? 2 : 1;
     for (uint32_t i = 0; i < p021_max_gqa_ratio; ++i) {
         if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
-            ggml_vk_create_pipeline2(device, device->pipeline_mul_mat_vec_p021_f16_f32[i], "mul_mat_vec_p021_f16_f32"+std::to_string(i+1), mul_mat_vec_p021_f16_f32_subgroup_add_len, mul_mat_vec_p021_f16_f32_subgroup_add_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_p021_push_constants), {1, 1, 1}, {device->subgroup_size, i + 1}, 1, true, true);
+            ggml_vk_create_pipeline2(device, device->pipeline_mul_mat_vec_p021_f16_f32[i], "mul_mat_vec_p021_f16_f32"+std::to_string(i+1), mul_mat_vec_p021_f16_f32_subgroup_add_len, mul_mat_vec_p021_f16_f32_subgroup_add_data, "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_p021_push_constants), {1, 1, 1}, {device->subgroup_size, i + 1, device->p021_rows}, 1, true, true);
         } else {
             ggml_vk_create_pipeline2(device, device->pipeline_mul_mat_vec_p021_f16_f32[i], "mul_mat_vec_p021_f16_f32"+std::to_string(i+1), mul_mat_vec_p021_f16_f32_len,              mul_mat_vec_p021_f16_f32_data,              "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_p021_push_constants), {1, 1, 1}, {device->subgroup_size, i + 1}, 1, true);
         }
@@ -8761,8 +8783,8 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     }
 
     // q6_k only has 2-byte alignment which makes it somewhat problematic,
-    // using MMVQ is only a win on Intel.
-    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL;
+    // using MMVQ is only a win on Intel and PowerVR.
+    bool mmvq_q6 = device->vendor_id == VK_VENDOR_ID_INTEL || ggml_vk_mmvq_use_udot(device);
     if (src0_type == GGML_TYPE_Q6_K && !mmvq_q6) {
         return false;
     }
@@ -8859,7 +8881,7 @@ vk_pipeline ggml_vk_mat_vec_pipeline(ggml_backend_vk_context * ctx, const ggml_t
     };
     const bool b_bf16 = b->type == GGML_TYPE_BF16;
     vk_pipeline pipeline;
-    if (ctx->device->integer_dot_signed && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
+    if (ggml_vk_mmvq_supported(ctx->device, indexed) && (b->type == GGML_TYPE_F32 || b_bf16) && ggml_is_contiguous(b) &&
         (b->ne[1] * b->ne[0]) % (b_bf16 ? 8 : 4) == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) &&
         ggml_vk_should_use_mmvq(ctx->device, a->ne[1], b->ne[indexed ? 2 : 1], b->ne[0], a->type)) {
         pipeline = get_pipeline(GGML_TYPE_Q8_1);
@@ -9204,7 +9226,7 @@ static void ggml_vk_mul_mat_vec_p021_f16_f32(ggml_backend_vk_context * ctx, vk_c
             d_D,
             d_F0,
             d_F1,
-        }, pc, { 1, (uint32_t)ne01, workgroups_z });
+        }, pc, { 1, CEIL_DIV((uint32_t)ne01, ctx->device->p021_rows), workgroups_z });
 }
 
 static void ggml_vk_mul_mat_vec_nc_f16_f32(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -10483,7 +10505,7 @@ static bool ggml_vk_moe_tensors_ok(const ggml_backend_vk_context * ctx, const gg
         const ggml_tensor * su = ggml_get_src_scale(up, 0);
         // Fused gate+up was slower when the regular mat-vec used MMVQ.
         const ggml_tensor * a = mm->src[0];
-        if (ctx->device->integer_dot_signed &&
+        if (ggml_vk_mmvq_supported(ctx->device, mm->op == GGML_OP_MUL_MAT_ID) &&
             ggml_vk_src1_prec_allows_q8(mm) &&
             ggml_vk_should_use_mmvq(ctx->device, (uint32_t)a->ne[1], 1, (uint32_t)a->ne[0], a->type)) {
             return false;
