@@ -2021,9 +2021,14 @@ static bool ggml_vk_matmul_shmem_support(const vk_device& device, const std::vec
     return supported;
 }
 
-// MMQ uses the mixed signedness dot product (MMQ_SUDOT) when the signed one is not accelerated
+// MMQ uses unsigned A quants (MMQ_SUDOT) when the signed dot product is not accelerated
 static bool ggml_vk_mmq_use_sudot(const vk_device& device) {
-    return device->integer_dot_mixed && !device->integer_dot_signed;
+    return (device->integer_dot_mixed || device->integer_dot_unsigned) && !device->integer_dot_signed;
+}
+
+// MMQ also uses unsigned B quants (MMQ_UDOT) when only the unsigned dot product is accelerated
+static bool ggml_vk_mmq_use_udot(const vk_device& device) {
+    return ggml_vk_mmq_use_sudot(device) && !device->integer_dot_mixed;
 }
 
 static bool ggml_vk_matmul_int_shmem_support(const vk_device& device, const std::vector<uint32_t>& warptile, bool mul_mat_id, ggml_type src0_type) {
@@ -3200,10 +3205,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                              uint32_t rsgs = 0) {
         auto tc = filter_tc(tc_base, key.type_a, key.mul_mat_id, true);
         if (!tc.empty()) {
-            // constant_id 11 is MMQ_SUDOT
+            // constant_id 11 is MMQ_SUDOT, 12 is MMQ_UDOT
             spec_fn_t mmq_spec = [&](const std::vector<uint32_t>& wt, bool) {
                 std::vector<uint32_t> spec = wt;
                 spec.push_back(ggml_vk_mmq_use_sudot(device) ? 1u : 0u);
+                spec.push_back(ggml_vk_mmq_use_udot(device) ? 1u : 0u);
                 if (!key.mul_mat_id) {
                     const bool n_first = device->architecture == AMD_GCN &&
                         std::find(gcn_mmq_n_first_types.begin(), gcn_mmq_n_first_types.end(), key.type_a) != gcn_mmq_n_first_types.end();
@@ -3619,8 +3625,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             cm1_create_mmq({GGML_TYPE_Q6_K,   GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_q6_k_q8_1",   MATMUL_SHADERS(matmul_id_subgroup_q6_k_q8_1_cm1),   sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count);
             if (!rdna4) { cm1_create_mmq({GGML_TYPE_NVFP4, GGML_TYPE_Q8_1, true, false}, tc_mmq_cm1_int_k, "matmul_id_subgroup_nvfp4_q8_1",  MATMUL_SHADER_F32(matmul_id_subgroup_nvfp4_q8_1_cm1),  sizeof(vk_mat_mat_id_push_constants), mul_mat_id_param_count); }
         }
-        if (ggml_vk_intel_alchemist(device) && device->integer_dot_product) {
-            // int8 dot product beats coopmat for quants on Alchemist, use it as without coopmat
+        if ((ggml_vk_intel_alchemist(device) || device->vendor_id == VK_VENDOR_ID_IMAGINATION) && device->integer_dot_product) {
+            // int8 dot product beats coopmat for quants on Alchemist and PowerVR, use it as without coopmat
             create_mmq_int();
             if (device->subgroup_ballot && device->subgroup_require_full_support && subgroup_min_size_16) {
                 create_mmqid_int();
@@ -5758,7 +5764,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->integer_dot_signed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated;
         device->integer_dot_mixed = shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
         device->integer_dot_unsigned = shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated;
-        device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed);
+        device->integer_dot_product = device->integer_dot_product && (device->integer_dot_signed || device->integer_dot_mixed || device->integer_dot_unsigned);
         if (ggml_vk_integer_dot_broken(device->driver_id, device->properties.deviceID)) {
             device->integer_dot_product = false;
         }
@@ -6775,7 +6781,8 @@ static void ggml_vk_print_gpu_info(size_t idx) {
 
     integer_dot_product = integer_dot_product
                        && (shader_integer_dot_product_props.integerDotProduct4x8BitPackedSignedAccelerated ||
-                           shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated)
+                           shader_integer_dot_product_props.integerDotProduct4x8BitPackedMixedSignednessAccelerated ||
+                           shader_integer_dot_product_props.integerDotProduct4x8BitPackedUnsignedAccelerated)
                        && shader_integer_dot_product_features.shaderIntegerDotProduct
                        && !ggml_vk_integer_dot_broken(driver_props.driverID, props2.properties.deviceID);
 

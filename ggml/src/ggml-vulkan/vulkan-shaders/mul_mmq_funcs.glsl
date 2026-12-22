@@ -5,6 +5,9 @@
 #include "types.glsl"
 
 int32_t mmq_dot(const int32_t a, const int32_t b) {
+    if (MMQ_UDOT) {
+        return int32_t(dotPacked4x8EXT(uint32_t(a), uint32_t(b)));
+    }
     // With MMQ_SUDOT the A quants must be unsigned
     if (MMQ_SUDOT) {
         return dotPacked4x8EXT(uint32_t(a), b);
@@ -15,6 +18,38 @@ int32_t mmq_dot(const int32_t a, const int32_t b) {
 // With MMQ_SUDOT, flip the sign bit of each byte. This adds a bias of 128 to signed quants.
 int32_t mmq_a_store(const int32_t v) {
     return MMQ_SUDOT ? v ^ int32_t(0x80808080) : v;
+}
+
+// Start value of a dot product sum. With MMQ_UDOT it removes the bias of the B quants: sum(a * b) = sum(a * (b + 128)) - 128 * sum(a)
+int32_t mmq_sum_init(const uint ib_a, const uint block_half) {
+    return MMQ_UDOT ? cache_a_bias[ib_a][block_half] : 0;
+}
+
+int32_t mmq_sum_init(const uint ib_a) {
+    return mmq_sum_init(ib_a, 0) + mmq_sum_init(ib_a, 1);
+}
+
+void block_a_bias_to_registers(const uint reg_ib) {
+    uvec2 bias = uvec2(0);
+    [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
+#if defined(DATA_A_Q2_K)
+        const uint32_t qs_a = (cache_a[reg_ib].qs[iqs / 4] >> ((iqs % 4) * 2)) & 0x03030303;
+#elif defined(DATA_A_Q4_0) || defined(DATA_A_Q4_1) || defined(DATA_A_Q5_0) || defined(DATA_A_Q5_1) || defined(DATA_A_Q3_K) || defined(DATA_A_Q4_K)
+        const uint32_t qs_a = (cache_a[reg_ib].qs[iqs / 2] >> ((iqs % 2) * 4)) & 0x0F0F0F0F;
+#else
+        const uint32_t qs_a = uint32_t(cache_a[reg_ib].qs[iqs]);
+#endif
+        bias[iqs / 4] += dotPacked4x8EXT(qs_a, 0x80808080u);
+    }
+#if defined(DATA_A_Q5_0) || defined(DATA_A_Q5_1)
+    // 5th bit of the quants
+    bias.x += 128 * 16 * bitCount(cache_a[reg_ib].qh);
+#elif defined(DATA_A_Q2_K)
+    // Q2_K has a sum of the scaled quants and a sum of the mins, 16 values for each scale
+    const uvec2 scales = uvec2(cache_a[reg_ib].scales);
+    bias = uvec2(bias.x * (scales.x & 0xF) + bias.y * (scales.y & 0xF), 128 * 16 * ((scales.x >> 4) + (scales.y >> 4)));
+#endif
+    cache_a_bias[reg_ib] = -ivec2(bias);
 }
 
 // Each iqs value maps to a 32-bit integer
@@ -52,7 +87,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 8; ++iqs) {
         q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
     }
@@ -106,7 +141,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
         const uint32_t vui = cache_a[ib_a].qs[iqs];
         const i32vec2 qs_a = i32vec2( vui       & 0x0F0F0F0F,
@@ -177,7 +212,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
         const uint32_t vui = cache_a[ib_a].qs[iqs];
         const int32_t qh = int32_t(cache_a[ib_a].qh >> (4 * iqs));
@@ -229,7 +264,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
         const int32_t qs_b = cache_b.qs[iqs];
@@ -281,7 +316,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
 
@@ -328,7 +363,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
     }
@@ -375,7 +410,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
     }
@@ -431,8 +466,8 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t sum_d = 0;
-    int32_t sum_m = 0;
+    int32_t sum_d = mmq_sum_init(ib_a, 0);
+    int32_t sum_m = mmq_sum_init(ib_a, 1);
 
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         const uint8_t scale = uint8_t(cache_a[ib_a].scales[iqs / 4]);
@@ -499,7 +534,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     float result = 0.0;
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a, 0);
 
     [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
         // Subtract 4 from the quants to correct the 3rd bit offset. MMQ_SUDOT keeps them unsigned and subtracts 4 times the B sum.
@@ -512,7 +547,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 4 * cache_b_qsum[0];
     }
     result += float(cache_a[ib_a].d_scales[0]) * float(q_sum);
-    q_sum = 0;
+    q_sum = mmq_sum_init(ib_a, 1);
 
     [[unroll]] for (uint iqs = 4; iqs < 8; iqs++) {
         const int32_t qs_u = int32_t((cache_a[ib_a].qs[iqs / 2] >> ((iqs % 2) * 4)) & 0x0F0F0F0F);
@@ -584,7 +619,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
 
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
 #if defined(DATA_A_Q4_K)
@@ -645,7 +680,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     float result = 0.0;
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a, 0);
 
     [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
@@ -656,7 +691,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 32 * cache_b_qsum[0];
     }
     result += float(cache_a[ib_a].d_scales[0]) * float(q_sum);
-    q_sum = 0;
+    q_sum = mmq_sum_init(ib_a, 1);
 
     [[unroll]] for (uint iqs = 4; iqs < 8; iqs++) {
         const int32_t qs_a = cache_a[ib_a].qs[iqs];
@@ -721,7 +756,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
     }
@@ -926,7 +961,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
     float result = 0.0;
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a, 0);
 
     [[unroll]] for (uint iqs = 0; iqs < 4; iqs++) {
         q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
@@ -935,7 +970,7 @@ ACC_TYPE mmq_dot_product(const uint ib_a) {
         q_sum -= 128 * cache_b_qsum[0];
     }
     result += float(cache_a[ib_a].dm.x) * float(q_sum);
-    q_sum = 0;
+    q_sum = mmq_sum_init(ib_a, 1);
 
     [[unroll]] for (uint iqs = 4; iqs < 8; iqs++) {
         q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
@@ -960,7 +995,7 @@ void block_a_to_registers(const uint reg_ib, const uint buf_ib) {
 }
 
 ACC_TYPE mmq_dot_product(const uint ib_a) {
-    int32_t q_sum = 0;
+    int32_t q_sum = mmq_sum_init(ib_a);
     [[unroll]] for (uint iqs = 0; iqs < 8; iqs++) {
         q_sum += mmq_dot(cache_a[ib_a].qs[iqs], cache_b.qs[iqs]);
     }
@@ -981,15 +1016,16 @@ void block_b_to_shmem(const uint buf_ib, const uint ib, const uint iqs, const bo
             buf_b[buf_ib].ds = FLOAT_TYPEV2(data_b[ib_outer].ds[ib_inner]);
         }
 
-        const ivec4 values = data_b[ib_outer].qs[ib_inner * 2 + iqs];
+        // With MMQ_UDOT, flip the sign bit of each byte. This adds a bias of 128.
+        const ivec4 values = data_b[ib_outer].qs[ib_inner * 2 + iqs] ^ (MMQ_UDOT ? int32_t(0x80808080) : 0);
         buf_b[buf_ib].qs[iqs * 4    ] = values.x;
         buf_b[buf_ib].qs[iqs * 4 + 1] = values.y;
         buf_b[buf_ib].qs[iqs * 4 + 2] = values.z;
         buf_b[buf_ib].qs[iqs * 4 + 3] = values.w;
 #ifdef MMQ_B_SUMS
         if (MMQ_SUDOT) {
-            buf_b_qsum[buf_ib * 2 + iqs] = dotPacked4x8EXT(values.x, 0x01010101u) + dotPacked4x8EXT(values.y, 0x01010101u) +
-                                           dotPacked4x8EXT(values.z, 0x01010101u) + dotPacked4x8EXT(values.w, 0x01010101u);
+            buf_b_qsum[buf_ib * 2 + iqs] = mmq_dot(0x01010101, values.x) + mmq_dot(0x01010101, values.y) +
+                                           mmq_dot(0x01010101, values.z) + mmq_dot(0x01010101, values.w) - (MMQ_UDOT ? 16 * 128 : 0);
         }
 #endif
     } else {
