@@ -2613,6 +2613,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         } else if (device->vendor_id == VK_VENDOR_ID_QUALCOMM && device->coopmat_support) {
             m_warptile     = { 64, 64, 64, 16, 64, 64, 1, tm_l, tn_l, tk_l, 64 };
             m_warptile_mmq = { 64, 64, 64, 32, 64, 64, 1, tm_m, tn_m, tk_m, 64 };
+        } else if (device->vendor_id == VK_VENDOR_ID_IMAGINATION && ggml_vk_mmq_use_udot(device)) {
+            // Fewer registers. With the default large tile Q4_0 spills, and Mesa can run out of memory for the spills.
+            l_warptile_mmq_int = { 128, 128, 128, 32, mm_warp_8 * 2, 64, 1, 4, 2, 1, mm_warp_8 };
+            m_warptile_mmq_int = { 128,  64,  64, 32, mm_warp_8,     32, 1, 2, 2, 1, mm_warp_8 };
         }
 
         l_mmq_wg_denoms = l_wg_denoms = {128, 128, 1 };
