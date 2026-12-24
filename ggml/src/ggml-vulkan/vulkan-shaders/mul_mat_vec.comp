@@ -253,11 +253,77 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     reduce_result(temp, d_offset, first_row, num_rows, tid);
 }
 
+#if defined(DATA_A_F16) && defined(USE_SUBGROUP_ADD_NO_SHMEM) && !defined(MUL_MAT_ID)
+#define HAS_ROW_GROUPS
+// Split the lanes of the workgroup into ROW_GROUPS groups that work on different rows.
+layout (constant_id = 4) const uint ROW_GROUPS = 1;
+const uint ROWS_PER_LANE = NUM_ROWS / ROW_GROUPS; // NUM_ROWS must be a multiple of ROW_GROUPS
+
+// Only for NUM_COLS == 1. All loads are in bounds, so this path does not need robust buffer access.
+void compute_row_groups(const uint first_row) {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lanes = BLOCK_SIZE / ROW_GROUPS;
+    const uint rs = tid / lanes;
+    const uint lane = tid % lanes;
+
+    get_offsets(a_offset, b_offset, d_offset);
+
+    FLOAT_TYPE acc[ROWS_PER_LANE];
+    uint a_row[ROWS_PER_LANE];
+    // The last workgroup can have fewer rows. Repeat the last row there and drop the result below.
+    [[unroll]] for (uint n = 0; n < ROWS_PER_LANE; ++n) {
+        acc[n] = FLOAT_TYPE(0);
+        a_row[n] = a_offset + min(first_row + rs + n * ROW_GROUPS, p.stride_d - 1) * p.ncols;
+    }
+
+    if (p.ncols % 4 == 0 && a_offset % 4 == 0 && b_offset % 4 == 0) {
+        for (uint col = 4 * lane; col < p.ncols; col += 4 * lanes) {
+            const vec4 b = load_b_vec4((b_offset + col) / 4);
+            [[unroll]] for (uint n = 0; n < ROWS_PER_LANE; ++n) {
+                acc[n] += dot(dequantize4_aligned(a_row[n] + col, 0, 0), b);
+            }
+        }
+    } else {
+        for (uint col = lane; col < p.ncols; col += lanes) {
+            const FLOAT_TYPE b = FLOAT_TYPE(load_b_scalar(b_offset + col));
+            [[unroll]] for (uint n = 0; n < ROWS_PER_LANE; ++n) {
+                acc[n] = fma(dequantize1(a_row[n] + col, 0, 0), b, acc[n]);
+            }
+        }
+    }
+
+    // Keep the sums in an array. SPIRV-Cross can move a subgroupAdd into the select below (SPIRV-Cross PR 2730).
+    FLOAT_TYPE rows[NUM_ROWS];
+    [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+        rows[r] = r % ROW_GROUPS == rs ? acc[r / ROW_GROUPS] : FLOAT_TYPE(0);
+        rows[r] = subgroupAdd(rows[r]);
+    }
+    if (tid < NUM_ROWS && first_row + tid < p.stride_d) {
+        FLOAT_TYPE value = FLOAT_TYPE(0);
+        [[unroll]] for (uint r = 0; r < NUM_ROWS; ++r) {
+            if (tid == r) {
+                value = rows[r];
+            }
+        }
+        store_output(0, tid, d_offset, first_row, value);
+    }
+}
+#endif
+
 void main() {
     const uint first_row = NUM_ROWS * (gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.z);
 
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
+#endif
+
+#ifdef HAS_ROW_GROUPS
+    if (ROW_GROUPS > 1) {
+        if (first_row < p.stride_d) {
+            compute_row_groups(first_row);
+        }
+        return;
+    }
 #endif
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
